@@ -10,7 +10,8 @@ import json
 import time
 import logging
 import google.generativeai as genai
-from google.cloud import texttospeech
+from google.genai import types
+import wave
 from pydub import AudioSegment
 import tempfile
 from mutagen.mp3 import MP3
@@ -64,39 +65,56 @@ def generate_script(topic: str, minutes: int, lang: str) -> dict:
     return {}
 
 
-def generate_tts(script: dict, lang_code: str, temp_dir: str) -> (str, list):
-    """Generates TTS audio for the script and returns the full audio path and segment durations."""
-    client = texttospeech.TextToSpeechClient()
+def generate_tts(script: dict, temp_dir: str) -> (str, list):
+    """Generates TTS audio for the script using the Gemini API and returns the full audio path and segment durations."""
+
+    def wave_file(filename, pcm, channels=1, rate=24000, sample_width=2):
+        with wave.open(filename, "wb") as wf:
+            wf.setnchannels(channels)
+            wf.setsampwidth(sample_width)
+            wf.setframerate(rate)
+            wf.writeframes(pcm)
+
+    client = genai.Client()
     segment_durations = []
     combined_audio = AudioSegment.empty()
 
     for i, segment in enumerate(script['segments']):
         narration = segment['narration']
-        synthesis_input = texttospeech.SynthesisInput(text=narration)
-        voice = texttospeech.VoiceSelectionParams(
-            language_code=lang_code, name=f"{lang_code}-Standard-A"
-        )
-        audio_config = texttospeech.AudioConfig(
-            audio_encoding=texttospeech.AudioEncoding.MP3
-        )
-
         try:
             logging.info(f"Generating audio for segment {i + 1}...")
-            response = client.synthesize_speech(
-                input=synthesis_input, voice=voice, config=audio_config
+            response = client.models.generate_content(
+                model="gemini-2.5-flash-preview-tts",
+                contents=narration,
+                config=types.GenerateContentConfig(
+                    response_modalities=["AUDIO"],
+                    speech_config=types.SpeechConfig(
+                        voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                voice_name='Charon', # Using a consistent, informative voice
+                            )
+                        )
+                    ),
+                )
             )
-            segment_audio_path = os.path.join(temp_dir, f"segment_{i}.mp3")
-            with open(segment_audio_path, "wb") as out:
-                out.write(response.audio_content)
+            data = response.candidates[0].content.parts[0].inline_data.data
 
-            audio = MP3(segment_audio_path)
-            segment_durations.append(audio.info.length)
-            combined_audio += AudioSegment.from_mp3(segment_audio_path)
+            # Save the WAV file to the temporary directory
+            segment_audio_path = os.path.join(temp_dir, f"segment_{i}.wav")
+            wave_file(segment_audio_path, data)
+
+            # Load the WAV file with pydub, get duration, and append to combined audio
+            audio_segment = AudioSegment.from_wav(segment_audio_path)
+            segment_durations.append(audio_segment.duration_seconds)
+            combined_audio += audio_segment
+
             logging.info(f"Audio for segment {i + 1} generated successfully.")
+
         except Exception as e:
             logging.error(f"Error generating TTS for segment {i + 1}: {e}")
             sys.exit(1)
 
+    # Export the combined audio as an MP3 file
     full_audio_path = os.path.join(temp_dir, "full_audio.mp3")
     combined_audio.export(full_audio_path, format="mp3")
     logging.info(f"Full audio saved to {full_audio_path}")
@@ -234,7 +252,7 @@ def main():
     with tempfile.TemporaryDirectory() as temp_dir:
         logging.info(f"Created temporary directory: {temp_dir}")
 
-        full_audio_path, segment_durations = generate_tts(script, args.lang_code, temp_dir)
+        full_audio_path, segment_durations = generate_tts(script, temp_dir)
 
         logging.info("TTS generation complete.")
         logging.info(f"Full audio path: {full_audio_path}")

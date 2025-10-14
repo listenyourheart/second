@@ -1,5 +1,4 @@
 google-generativeai
-google-cloud-texttospeech
 moviepy
 pollinations
 pydub
